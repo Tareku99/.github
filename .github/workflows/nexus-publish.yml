@@ -103,6 +103,7 @@ jobs:
                   digest = hashlib.file_digest(file, "sha256").hexdigest()
               if digest != hashes[asset]:
                   raise SystemExit(f"SHA-256 mismatch: {asset}")
+              package["sha256"] = digest
               with zipfile.ZipFile(asset) as archive:
                   members = archive.namelist()
                   expected = package.get("single_member")
@@ -127,11 +128,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           ASSET: ${{ matrix.asset }}
+          EXPECTED_SHA256: ${{ matrix.sha256 }}
         run: |
           set -euo pipefail
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET"
-          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.txt
-          awk -v asset="$ASSET" '$2 == asset { print }' SHA256SUMS.txt | sha256sum --check --strict
+          printf '%s  %s\n' "$EXPECTED_SHA256" "$ASSET" | sha256sum --check --strict
       - name: Upload to existing Nexus file
         uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2 # v1.0.0-beta.11
         with:

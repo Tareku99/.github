@@ -1,0 +1,146 @@
+name: Shared Nexus Mods publish
+
+on:
+  workflow_call:
+    inputs:
+      packages:
+        description: JSON array of release ZIPs and their Nexus file metadata
+        type: string
+        required: true
+    secrets:
+      nexus_api_key:
+        description: Nexus Mods API key for the mod owner
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-release-${{ github.event.release.tag_name }}
+
+jobs:
+  verify:
+    if: github.event_name == 'release' && github.event.action == 'published' && !github.event.release.prerelease && startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.assets.outputs.version }}
+      packages: ${{ steps.assets.outputs.packages }}
+    steps:
+      - name: Require the Nexus API key
+        env:
+          NEXUS_API_KEY: ${{ secrets.nexus_api_key }}
+        run: |
+          if [[ -z "$NEXUS_API_KEY" ]]; then
+            echo 'Configure the caller repository Nexus API secret.' >&2
+            exit 1
+          fi
+
+      - name: Verify release source and packages
+        id: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PACKAGES: ${{ inputs.packages }}
+        run: |
+          set -euo pipefail
+          pattern='^v([0-9]+\.[0-9]+\.[0-9]+)$'
+          if [[ ! "$RELEASE_TAG" =~ $pattern ]]; then
+            echo 'Nexus publishing requires a stable vX.Y.Z tag.' >&2
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$RELEASE_TAG...${DEFAULT_BRANCH//\//%2F}" --jq '.status')"
+          if [[ "$status" != ahead && "$status" != identical ]]; then
+            echo 'The release tag must point to a commit on the default branch.' >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import zipfile
+
+          packages = json.loads(os.environ["PACKAGES"])
+          if not isinstance(packages, list) or not packages:
+              raise SystemExit("Provide at least one Nexus package")
+          assets, file_ids = set(), set()
+          for package in packages:
+              asset, file_id = package["asset"], package["file_id"]
+              if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.zip", asset):
+                  raise SystemExit(f"Invalid release ZIP name: {asset}")
+              if not re.fullmatch(r"[1-9][0-9]*", file_id):
+                  raise SystemExit(f"Missing or invalid Nexus file ID for {asset}")
+              if not re.fullmatch(r"[A-Za-z0-9 _'().-]+", package["display_name"]):
+                  raise SystemExit(f"Invalid Nexus display name for {asset}")
+              if asset in assets or file_id in file_ids:
+                  raise SystemExit("Release ZIP names and Nexus file IDs must be distinct")
+              if not isinstance(package["primary"], bool):
+                  raise SystemExit(f"Primary must be a boolean for {asset}")
+              assets.add(asset)
+              file_ids.add(file_id)
+          if sum(package["primary"] for package in packages) > 1:
+              raise SystemExit("Only one package can be primary")
+
+          command = [
+              "gh", "release", "download", os.environ["RELEASE_TAG"],
+              "--repo", os.environ["GITHUB_REPOSITORY"], "--pattern", "SHA256SUMS.txt",
+          ]
+          for asset in sorted(assets):
+              command.extend(["--pattern", asset])
+          subprocess.run(command, check=True)
+
+          lines = Path("SHA256SUMS.txt").read_text(encoding="ascii").splitlines()
+          hashes = dict(line.split("  ", 1)[::-1] for line in lines)
+          if len(lines) != len(assets) or hashes.keys() != assets:
+              raise SystemExit("Checksum file must list each configured ZIP exactly once")
+          for package in packages:
+              asset = package["asset"]
+              with Path(asset).open("rb") as file:
+                  digest = hashlib.file_digest(file, "sha256").hexdigest()
+              if digest != hashes[asset]:
+                  raise SystemExit(f"SHA-256 mismatch: {asset}")
+              with zipfile.ZipFile(asset) as archive:
+                  members = archive.namelist()
+                  expected = package.get("single_member")
+                  if not members or archive.testzip() is not None or (expected and members != [expected]):
+                      raise SystemExit(f"Unexpected archive content: {asset}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"packages={json.dumps(packages, separators=(',', ':'))}", file=output)
+          PY
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+  upload:
+    needs: verify
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.verify.outputs.packages) }}
+    steps:
+      - name: Download verified release ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.txt
+          awk -v asset="$ASSET" '$2 == asset { print }' SHA256SUMS.txt | sha256sum --check --strict
+      - name: Upload to existing Nexus file
+        uses: Nexus-Mods/upload-action@98532f7670c27cbecc78fae03fa3e278147827e2 # v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.nexus_api_key }}
+          file_id: ${{ matrix.file_id }}
+          filename: ${{ matrix.asset }}
+          version: ${{ needs.verify.outputs.version }}
+          display_name: ${{ matrix.display_name }}
+          category: main
+          allow_mod_manager_download: true
+          primary_mod_manager_download: ${{ matrix.primary }}
+          update_mod_version: ${{ matrix.primary }}

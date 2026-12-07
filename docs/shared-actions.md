@@ -104,3 +104,35 @@ In an informational final job, pass the results from `toJSON(needs)`. Successful
 jobs expose their GHCR tags and digest to the report.
 
 Maintain the same required check names in app callers when updating these pins.
+## Shared Nexus Mods publishing
+
+Mod repositories build their own ZIPs and attach them and `SHA256SUMS.txt` to a GitHub release. The publisher runs when a stable release is published. It verifies that the `vX.Y.Z` tag points to a commit on the caller's default branch, checks the ZIPs and their SHA-256 checksums, and uploads each ZIP to its existing Nexus file with mod manager downloads enabled. Prereleases and legacy tags are skipped.
+
+Pin the reusable workflow to a full commit SHA. Store the key as a caller repository Actions secret and supply the Nexus file IDs from the mod's Files tab. Each listed ZIP needs a separate file ID and a checksum line in the format produced by `sha256sum`. The optional `single_member` field requires exactly that archive member. Use at most one `primary` package. The primary file also updates the Nexus mod version.
+
+```yaml
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    uses: Tareku99/.github/.github/workflows/nexus-publish.yml@<full-commit-sha>
+    with:
+      packages: >-
+        [
+          {
+            "asset": "my-mod.zip",
+            "file_id": "${{ vars.NEXUS_FILE_ID }}",
+            "display_name": "My Mod",
+            "primary": true
+          }
+        ]
+    secrets:
+      nexus_api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+```
+
+Build tools, package layout, and the decision to publish a release belong in the caller. For transient upload errors, rerun the failed jobs in the caller's Actions tab.
